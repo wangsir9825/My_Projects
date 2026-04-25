@@ -1,6 +1,5 @@
 """
-简化版图片高清化脚本 - 修复版
-解决 model=None 导致的错误
+简化版图片高清化脚本
 """
 
 import cv2
@@ -9,6 +8,7 @@ import numpy as np
 from pathlib import Path
 import os
 import sys
+import gc
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning, module="realesrgan") # 消除PyTorch 安全性警告
 
@@ -232,12 +232,21 @@ def download_model(model_name='RealESRGAN_x4plus'):
 class ImageUpscaler:
     """图片高清化处理器"""
     
-    def __init__(self, use_gpu=True):
+    def __init__(self, use_gpu=True, tile_size=512, tile_pad=10):
+        """
+        Args:
+            use_gpu: 是否使用 GPU
+            tile_size: 分块大小（默认 512，显存不足可设为 256）
+            tile_pad: 分块边缘填充（处理边界过渡）
+        """
         from realesrgan import RealESRGANer
         
         self.device = 'cuda' if use_gpu and torch.cuda.is_available() else 'cpu'
         if self.device == 'cuda':
             print(f"✓ GPU: {torch.cuda.get_device_name(0)}")
+            # 显示可用显存
+            free_mem = torch.cuda.get_device_properties(0).total_memory / 1024**3
+            print(f"✓ 显存: {free_mem:.1f} GiB")
         else:
             print("✓ 使用 CPU")
         
@@ -257,14 +266,18 @@ class ImageUpscaler:
             scale=4
         )
         
-        # 初始化 upsampler
+        # 初始化 upsampler（关键：添加 tile_size）
         self.upsampler = RealESRGANer(
             scale=4,
             model_path=model_path,
-            model=model,  # 传入模型实例
+            model=model,
+            tile=tile_size,        # 分块大小
+            tile_pad=tile_pad,     # 边缘填充
+            pre_pad=0,
+            half=False,            # FP16 可能导致精度问题，保持 FP32
             device=self.device
         )
-        print("✓ 模型加载完成")
+        print(f"✓ 模型加载完成 (tile_size={tile_size})")
     
     def process(self, input_path, output_path, resolution='4k', quality=95):
         """处理单张图片"""
@@ -273,24 +286,59 @@ class ImageUpscaler:
         else:
             target = resolution
         
-        # 使用支持特殊字符路径的读取方式
+        # 读取图片，使用支持特殊字符路径的读取方式
         img = cv2_imread(input_path)
         if img is None:
             print(f"✗ 无法读取: {input_path}")
             return False, None
         
         h, w = img.shape[:2]
+        
+        # 计算放大倍数
         scale = target / min(w, h)
         
-        print(f"  {w}x{h} → 放大 {scale:.2f}x", end="")
+        # 安全检查：限制最大输出尺寸
+        max_output_size = 8000  # 最大 8000 像素
+        if min(w, h) * scale > max_output_size:
+            scale = max_output_size / min(w, h)
+            print(f"  警告：输出尺寸过大，已限制为 {max_output_size}px")
         
-        output, _ = self.upsampler.enhance(img, outscale=scale)
+        output_h = int(h * scale)
+        output_w = int(w * scale)
         
-        # 使用支持特殊字符路径的保存方式
-        cv2_imwrite(output_path, output, quality)
+        print(f"  {w}x{h} → 放大 {scale:.2f}x → {output_w}x{output_h}", end="")
         
-        print(f" → {output.shape[1]}x{output.shape[0]}")
-        return True, (output.shape[1], output.shape[0])
+        try:
+            # 执行放大
+            output, _ = self.upsampler.enhance(img, outscale=scale)
+            
+            # 保存图片
+            cv2_imwrite(output_path, output, quality)
+            
+            print(f" ✓")
+            
+            # 清理 GPU 缓存
+            if self.device == 'cuda':
+                torch.cuda.empty_cache()
+                gc.collect()
+            
+            return True, (output.shape[1], output.shape[0])
+            
+        except torch.cuda.OutOfMemoryError:
+            print(f"\n✗ 显存不足！")
+            print(f"  建议：减小 tile_size 参数（当前 512，可改为 256）")
+            print(f"  或者使用 CPU 模式：ImageUpscaler(use_gpu=False)")
+            
+            # 清理缓存
+            if self.device == 'cuda':
+                torch.cuda.empty_cache()
+                gc.collect()
+            
+            return False, None
+            
+        except Exception as e:
+            print(f"\n✗ 处理失败: {e}")
+            return False, None
     
     def batch_process(self, input_folder, output_folder, resolution='4k', overwrite=False):
         """批量处理文件夹"""
@@ -336,7 +384,7 @@ class ImageUpscaler:
 # ============================================
 # 简单函数接口
 # ============================================
-def upscale_image(input_path, output_path, resolution='4k', quality=95):
+def upscale_image(input_path, output_path, resolution='4k', quality=95, tile_size=512):
     """
     简单的高清化函数
     
@@ -345,8 +393,9 @@ def upscale_image(input_path, output_path, resolution='4k', quality=95):
         output_path: 输出图片路径
         resolution: 目标分辨率 ('1080p', '2k', '4k', '8k')
         quality: JPEG 质量 (1-100)
+        tile_size: 分块大小（显存不足时减小此值）
     """
-    upscaler = ImageUpscaler()
+    upscaler = ImageUpscaler(tile_size=tile_size)
     return upscaler.process(input_path, output_path, resolution, quality)
 
 
@@ -357,21 +406,22 @@ if __name__ == '__main__':
     import argparse
     
     parser = argparse.ArgumentParser(description='图片高清化工具')
-    parser.add_argument('--input', '-i', help='输入图片或文件夹')
-    parser.add_argument('--output', '-o', help='输出图片或文件夹')
-    parser.add_argument('--resolution', '-r', default='4k', 
-                        choices=['1080p', '2k', '2K', '4k', '4K', '8k', '8K'],
-                        help='目标分辨率')
+    parser.add_argument('-i', '--input', required=True, help='输入图片或文件夹')
+    parser.add_argument('-o', '--output', required=True, help='输出图片或文件夹')
+    parser.add_argument('-r', '--resolution', default='4k', help='目标分辨率 (1080p/2k/4k/8k)')
+    parser.add_argument('-t', '--tile-size', type=int, default=512, help='分块大小（显存不足时减小）')
+    parser.add_argument('--cpu', action='store_true', help='使用 CPU 模式')
     
     args = parser.parse_args()
     
-    if args.input and args.output:
-        upscaler = ImageUpscaler()
-        
-        if os.path.isdir(args.input):
-            upscaler.batch_process(args.input, args.output, args.resolution)
-        else:
-            upscaler.process(args.input, args.output, args.resolution)
+    input_path = Path(args.input)
+    
+    upscaler = ImageUpscaler(
+        use_gpu=not args.cpu,
+        tile_size=args.tile_size
+    )
+    
+    if input_path.is_file():
+        upscaler.process(args.input, args.output, args.resolution)
     else:
-        print("用法: python hd_upscaler_simple.py -i 输入路径 -o 输出路径 -r 4k")
-        print("示例: python hd_upscaler_simple.py -i ./input -o ./output -r 4k")
+        upscaler.batch_process(args.input, args.output, args.resolution)
